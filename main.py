@@ -148,23 +148,27 @@ async def sign_in(req: SignInRequest):
         raise HTTPException(status_code=400, detail=str(e))
 
 
-def _extract_code_from_text(text: str) -> str:
+def _extract_login_code_only(text: str, from_service_chat: bool = False) -> str:
     if not text:
         return ""
 
-    # الگوی دقیق متن اعلان ورود سروش‌پلاس (فارسی و انگلیسی)
-    patterns = [
-        r"کد\s*ورود\s*به\s*حساب\s*کاربری\s*سروش\s*[پ+]?لاس\s*[:：\-]?\s*(\d{4,8})(?!\d)",
-        r"SoroushPlus\s*account\s*login\s*code\s*[:：\-]?\s*(\d{4,8})(?!\d)",
-        r"(?:کد\s*(?:سروش|ورود|تایید)?|ورود\s*به\s*سروش|login\s*code)[^0-9]{0,50}(\d{4,8})(?!\d)",
+    # اولویت اول: الگوی دقیق پیام رسمی سروش‌پلاس (۵ یا ۶ رقم)
+    strict_patterns = [
+        r"کد\s*ورود\s*به\s*حساب\s*کاربری\s*سروش\s*[پ+]?لاس\s*[:：\-]?\s*(\d{5,6})(?!\d)",
+        r"SoroushPlus\s*account\s*login\s*code\s*[:：\-]?\s*(\d{5,6})(?!\d)",
+        r"کد\s*ورود[^0-9\n]{0,25}(\d{5,6})(?!\d)",
+        r"login\s*code[^0-9\n]{0,25}(\d{5,6})(?!\d)",
     ]
-    for pat in patterns:
+    for pat in strict_patterns:
         m = re.search(pat, text, re.IGNORECASE)
         if m:
             return m.group(1)
 
-    if any(w in text.lower() for w in ["سروش", "soroush", "login code", "کد ورود", "حساب کاربری"]):
-        m = re.search(r"(?<!\d)(\d{6}|\d{5}|\d{4})(?!\d)", text)
+    # اگر پیام صراحتاً در چت اعلانات سرویس / سروش است و کلمات کلیدی کد ورود دارد
+    if from_service_chat and any(
+        k in text.lower() for k in ["کد ورود", "login code", "حساب کاربری", "soroushplus", "سروش‌پلاس", "سروش پلاس"]
+    ):
+        m = re.search(r"(?<!\d)(\d{5,6})(?!\d)", text)
         if m:
             return m.group(1)
 
@@ -189,7 +193,7 @@ async def _invoke_flexible(fn: Any, *args, **kwargs) -> Any:
     return res
 
 
-async def _collect_from_result(res: Any, limit: int = 30) -> List[Tuple[str, int]]:
+async def _collect_from_result(res: Any, from_service_chat: bool = False, limit: int = 30) -> List[Tuple[str, int]]:
     out: List[Tuple[str, int]] = []
     items: List[Any] = []
 
@@ -232,18 +236,16 @@ async def _collect_from_result(res: Any, limit: int = 30) -> List[Tuple[str, int
                 or str(item)
             )
 
-        code = _extract_code_from_text(str(txt))
+        code = _extract_login_code_only(str(txt), from_service_chat=from_service_chat)
         if code:
             out.append((code, score))
 
     return out
 
 
-async def _find_latest_login_code(client: SoroushClient) -> Tuple[str, List[str]]:
-    seen_texts: List[str] = []
+async def _find_latest_login_code(client: SoroushClient) -> str:
     candidates: List[Tuple[str, int]] = []
 
-    # ۱) تلاش برای گرفتن لیست گفتگوها و پیدا کردن چت اعلانات سرویس / سروش
     dialog_methods = ["get_dialogs", "iter_dialogs", "get_chats"]
     dialogs: List[Any] = []
     for dm in dialog_methods:
@@ -262,17 +264,12 @@ async def _find_latest_login_code(client: SoroushClient) -> Tuple[str, List[str]
         except Exception:
             continue
 
-    # مرتب‌سازی چت‌ها طوری که اعلانات سرویس و سروش در اولویت باشند
-    prioritized_dialogs: List[Any] = []
-    other_dialogs: List[Any] = []
+    service_targets: List[Tuple[Any, bool]] = []
     for d in dialogs:
         d_str = str(getattr(d, "title", "") or getattr(d, "name", "") or d).lower()
-        if any(k in d_str for k in ["اعلانات", "سرویس", "سروش", "soroush", "service", "notification"]):
-            prioritized_dialogs.append(d)
-        else:
-            other_dialogs.append(d)
-
-    ordered_targets = prioritized_dialogs + other_dialogs[:15]
+        is_svc = any(k in d_str for k in ["اعلانات", "سرویس", "سروش", "soroush", "service", "notification"])
+        if is_svc:
+            service_targets.append((d, True))
 
     msg_methods = ["get_messages", "iter_messages", "get_history"]
     for mm in msg_methods:
@@ -280,8 +277,7 @@ async def _find_latest_login_code(client: SoroushClient) -> Tuple[str, List[str]
         if not callable(fn):
             continue
 
-        # خواندن پیام‌های هر چت هدف
-        for target in ordered_targets:
+        for target, is_svc in service_targets:
             peer = (
                 getattr(target, "entity", None)
                 or getattr(target, "input_entity", None)
@@ -292,40 +288,20 @@ async def _find_latest_login_code(client: SoroushClient) -> Tuple[str, List[str]
                 or target
             )
             try:
-                res = await _invoke_flexible(fn, peer, entity=peer, chat_id=peer, object_guid=peer, limit=20)
-                found_list = await _collect_from_result(res, limit=20)
+                res = await _invoke_flexible(fn, peer, entity=peer, chat_id=peer, object_guid=peer, limit=25)
+                found_list = await _collect_from_result(res, from_service_chat=is_svc, limit=25)
                 candidates.extend(found_list)
-                if found_list:
-                    break
             except Exception:
                 continue
-
-        # خواندن عمومی بدون peer در صورت وجود
-        try:
-            res_all = await _invoke_flexible(fn, limit=25)
-            found_all = await _collect_from_result(res_all, limit=25)
-            candidates.extend(found_all)
-        except Exception:
-            pass
 
         if candidates:
             break
 
-    # اگر از لیست گفتگوها هم کد در متن دیالوگ بود، جمع کن
-    if dialogs:
-        d_codes = await _collect_from_result(dialogs, limit=30)
-        candidates.extend(d_codes)
-        for d in dialogs[:5]:
-            s = str(getattr(d, "title", "") or getattr(d, "last_message", "") or d)
-            if s and len(seen_texts) < 5:
-                seen_texts.append(s[:80])
-
     if not candidates:
-        return "", seen_texts
+        return ""
 
-    # انتخاب جدیدترین کد بر اساس بیشترین امتیاز/زمان/ایندکس
     best_code, _ = max(candidates, key=lambda item: item[1])
-    return best_code, seen_texts
+    return best_code
 
 
 @app.post("/get_code")
@@ -338,11 +314,11 @@ async def get_latest_code(req: LatestCodeRequest):
     client = SoroushClient(StringSession(session_str))
     try:
         await client.connect()
-        code, seen = await _find_latest_login_code(client)
+        code = await _find_latest_login_code(client)
         if not code:
             raise HTTPException(
                 status_code=404,
-                detail=f"Login code not found. Samples: {seen}",
+                detail="5-digit/6-digit SoroushPlus login code not found",
             )
         return {
             "ok": True,
@@ -358,4 +334,4 @@ async def get_latest_code(req: LatestCodeRequest):
             await client.disconnect()
         except Exception:
             pass
-            
+    
